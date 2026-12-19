@@ -105,6 +105,12 @@ warn() {
     echo "Warning: $*" >&2
 }
 
+config_hint() {
+    if [[ ! -f "${CONFIG_FILE}" && -f "${SCRIPT_DIR}/aim.conf.example" ]]; then
+        echo "Hint: copy ${SCRIPT_DIR}/aim.conf.example to ${CONFIG_FILE}" >&2
+    fi
+}
+
 # Always clean up the staging temp directory on exit or error.
 cleanup() {
     if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
@@ -306,6 +312,7 @@ load_app_config() {
     if [[ "${found}" != "true" && "${SET_REPO}" != "true" && "${SET_DIR}" != "true" && ! -d "${INSTALL_DIR}" ]]; then
         local known
         known="$(list_configured_apps | paste -sd', ' - || true)"
+        config_hint
         die "App '${target}' not found in ${CONFIG_FILE} (and ${INSTALL_DIR} does not exist). Configured apps: ${known:-none}"
     fi
 
@@ -484,6 +491,7 @@ cmd_list() {
 
     if (( ${#apps[@]} == 0 )); then
         echo "No apps configured in ${CONFIG_FILE}."
+        config_hint
         return 0
     fi
 
@@ -892,7 +900,10 @@ run_for_targets() {
     local -a targets=()
     if [[ "${TARGET_ALL}" == "true" ]]; then
         mapfile -t targets < <(list_configured_apps)
-        (( ${#targets[@]} > 0 )) || die "No apps configured in ${CONFIG_FILE}."
+        if (( ${#targets[@]} == 0 )); then
+            config_hint
+            die "No apps configured in ${CONFIG_FILE}."
+        fi
     else
         [[ -n "${TARGET_APP}" ]] || die "Command '${COMMAND}' requires an <app> name or --all."
         targets=("${TARGET_APP}")

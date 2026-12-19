@@ -1,5 +1,9 @@
 # ==============================================================================
-# aim (AppImage Manager) — Application Configuration
+# aim (AppImage Manager) — Example Application Configuration
+#
+# Copy this file to one of:
+#   ~/.config/aim/aim.conf   (user config, takes precedence)
+#   ./aim.conf               (next to the `aim` script)
 #
 # Syntax:
 #   - INI-style [app_name] sections with `key = value` pairs.

@@ -1,0 +1,8 @@
+# Local user configuration (copy from aim.conf.example)
+aim.conf
+
+# Editor / OS junk
+*.swp
+*.swo
+*~
+.DS_Store
