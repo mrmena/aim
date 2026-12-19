@@ -1,0 +1,938 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# aim — AppImage Manager
+# Generic GitHub *.AppImage installer, updater, version pruner, and uninstaller.
+#
+# Dependencies: bash 4.3+, curl, jq, GNU find/readlink/install/date
+#
+# Config lookup order:
+#   1. --config <file> or $AIM_CONFIG
+#   2. ${XDG_CONFIG_HOME:-~/.config}/aim/aim.conf (if it exists)
+#   3. <script_dir>/aim.conf
+#
+# Environment variables:
+#   AIM_CONFIG         Override config file path
+#   AIM_INSTALL_ROOT   Default install parent directory (default: /opt)
+#   AIM_BIN_DIR        Default PATH symlink directory (default: /usr/local/bin)
+#   AIM_KEEP_VERSIONS  Default number of latest versions to keep (default: 2)
+#   AIM_PRIV_CMD       Privilege escalation command: doas, sudo, etc. (auto-detected)
+#   GITHUB_TOKEN       Optional GitHub token to avoid unauthenticated API limits
+#
+# Precedence: CLI flags > app section in aim.conf > environment/script defaults
+# ==============================================================================
+
+VERSION="20261219.1"
+
+# Resolve symlinks so invoking aim via ~/.local/bin/aim still finds aim.conf
+# beside the real script location.
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname "${SCRIPT_PATH}")"
+
+if [[ -n "${AIM_CONFIG:-}" ]]; then
+    CONFIG_FILE="${AIM_CONFIG}"
+elif [[ -f "${XDG_CONFIG_HOME:-${HOME}/.config}/aim/aim.conf" ]]; then
+    CONFIG_FILE="${XDG_CONFIG_HOME:-${HOME}/.config}/aim/aim.conf"
+else
+    CONFIG_FILE="${SCRIPT_DIR}/aim.conf"
+fi
+
+# Global defaults (used when an app config omits a field)
+DEFAULT_INSTALL_ROOT="${AIM_INSTALL_ROOT:-/opt}"
+DEFAULT_BIN_DIR="${AIM_BIN_DIR:-/usr/local/bin}"
+DEFAULT_KEEP_VERSIONS="${AIM_KEEP_VERSIONS:-2}"
+DEFAULT_ARCH="$(uname -m)"
+PRIV_CMD="${AIM_PRIV_CMD:-}"
+
+TMP_DIR=""
+
+# --- Helpers ------------------------------------------------------------------
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") <command> [app|--all] [options]
+
+aim ${VERSION} (AppImage Manager) — install, update, prune, and uninstall GitHub AppImages.
+
+Commands:
+  install   <app|--all>    Check and install/update the latest AppImage
+  update    <app|--all>    Alias for install
+  check     [app|--all]    Compare installed vs online version (default: --all)
+  list                     List configured apps and their installed versions
+  versions  <app>          List locally retained AppImage versions for an app
+  prune     <app|--all>    Remove old retained AppImages beyond --keep N
+  uninstall <app>          Remove an installed app, its symlinks, and metadata
+
+Options:
+  -a, --all                Target all apps defined in the config file
+  -c, --check              Check only (when used with install/update)
+  -f, --force              Re-download and install even if already up to date
+  -k, --keep <N|all>       Keep the latest N AppImage versions (N >= 1, or 'all')
+  -y, --yes                Skip confirmation prompts (e.g. for uninstall)
+      --config <file>      Path to apps config file (default: ${CONFIG_FILE})
+      --priv <cmd>         Privilege command: doas, sudo, etc. (default: auto)
+
+Ad-hoc / per-run override options:
+      --repo <url>         GitHub repository URL or owner/repo
+      --dir <path>         Install directory (default: ${DEFAULT_INSTALL_ROOT}/<app>)
+      --pattern <regex>    Case-insensitive ERE to match the *.AppImage asset
+      --symlink <name>     Stable symlink name inside install dir ("" to disable)
+      --bin <path>         Symlink on PATH ("" to disable)
+      --prereleases        Include GitHub pre-releases
+  -V, --version            Show version and exit
+  -h, --help               Show this help message
+
+Examples:
+  $(basename "$0") list
+  $(basename "$0") check
+  $(basename "$0") install bambustudio
+  $(basename "$0") install freecad --keep 3
+  $(basename "$0") update --all
+  $(basename "$0") versions freecad
+  $(basename "$0") prune --all --keep 1
+  $(basename "$0") uninstall freecad
+  $(basename "$0") install orcaslicer --repo https://github.com/SoftFever/OrcaSlicer --pattern 'Ubuntu2404.*\.AppImage$'
+EOF
+}
+
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
+
+warn() {
+    echo "Warning: $*" >&2
+}
+
+# Always clean up the staging temp directory on exit or error.
+cleanup() {
+    if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
+        rm -rf "${TMP_DIR}"
+    fi
+}
+trap cleanup EXIT
+
+require_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
+
+# Strip leading and trailing whitespace using pure bash parameter expansion.
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "${s}"
+}
+
+# Remove one matching pair of surrounding single or double quotes, if present.
+strip_quotes() {
+    local s="$1"
+    if [[ "${#s}" -ge 2 ]]; then
+        if [[ "${s:0:1}" == '"' && "${s: -1}" == '"' ]] || [[ "${s:0:1}" == "'" && "${s: -1}" == "'" ]]; then
+            s="${s:1:${#s}-2}"
+        fi
+    fi
+    printf '%s' "${s}"
+}
+
+# Validate --keep / keep_versions: require >= 1 (to avoid pruning the active
+# version) or the literal string "all" to disable pruning.
+validate_keep_value() {
+    local val="$1"
+    if [[ "${val}" == "all" ]]; then
+        return 0
+    fi
+    if [[ "${val}" =~ ^[0-9]+$ ]] && (( val >= 1 )); then
+        return 0
+    fi
+    die "Invalid keep value '${val}': must be a positive integer (>= 1) or 'all'."
+}
+
+# Normalize a GitHub URL or slug (e.g. https://github.com/owner/repo.git)
+# into "owner/repo" for GitHub REST API calls.
+parse_repo_slug() {
+    local repo="$1"
+    repo="${repo#https://github.com/}"
+    repo="${repo#http://github.com/}"
+    repo="${repo#github.com/}"
+    repo="${repo%.git}"
+    repo="${repo%/}"
+    [[ "${repo}" == */* ]] || die "Invalid GitHub repo: ${repo}"
+    printf '%s\n' "${repo}"
+}
+
+# Resolve the privilege escalation binary lazily (only when elevation is needed).
+# Auto-detection prefers doas when /etc/doas.conf is present, then falls back to
+# sudo, then doas. Honors explicit --priv / $AIM_PRIV_CMD overrides.
+resolve_priv_cmd() {
+    if [[ -n "${PRIV_CMD}" ]]; then
+        command -v "${PRIV_CMD}" >/dev/null 2>&1 \
+            || die "Configured privilege command not found: ${PRIV_CMD}"
+        return 0
+    fi
+
+    if command -v doas >/dev/null 2>&1 && [[ -f /etc/doas.conf ]]; then
+        PRIV_CMD="doas"
+    elif command -v sudo >/dev/null 2>&1; then
+        PRIV_CMD="sudo"
+    elif command -v doas >/dev/null 2>&1; then
+        PRIV_CMD="doas"
+    else
+        die "Elevated privileges required, but neither 'doas' nor 'sudo' was found (set --priv or AIM_PRIV_CMD)."
+    fi
+}
+
+# Check whether modifying $1 requires elevated privileges. Walks up to the nearest
+# existing parent so checks work even when INSTALL_DIR has not been created yet.
+needs_priv() {
+    local target="$1"
+    while [[ ! -e "${target}" && "${target}" != "/" ]]; do
+        target="$(dirname "${target}")"
+    done
+    [[ ! -w "${target}" && "${EUID}" -ne 0 ]]
+}
+
+# Execute a filesystem command directly or via doas/sudo depending on write
+# access to the target path ($1).
+run_priv() {
+    local target="$1"
+    shift
+    if needs_priv "${target}"; then
+        resolve_priv_cmd
+        "${PRIV_CMD}" "$@"
+    else
+        "$@"
+    fi
+}
+
+# Guardrail for uninstall: refuse to operate on broad system/home directories.
+is_safe_install_dir() {
+    local dir="$1"
+    while [[ "${dir}" != "/" && "${dir}" == */ ]]; do
+        dir="${dir%/}"
+    done
+    case "${dir}" in
+        ""|"/"|"/opt"|"/usr"|"/usr/local"|"/usr/local/bin"|"/home"|"${HOME}")
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# --- INI Config Parsing -------------------------------------------------------
+
+list_configured_apps() {
+    [[ -f "${CONFIG_FILE}" ]] || return 0
+    local line section
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        line="$(trim "${line}")"
+        if [[ "${line}" =~ ^\[([^]]+)\]$ ]]; then
+            section="$(trim "${BASH_REMATCH[1]}")"
+            [[ -n "${section}" ]] && printf '%s\n' "${section}"
+        fi
+    done < "${CONFIG_FILE}"
+}
+
+# Load configuration for a single app into globals:
+#   APP_NAME, GITHUB_REPO, INSTALL_DIR, ASSET_PATTERN, SYMLINK_NAME,
+#   BIN_SYMLINK, KEEP_VERSIONS, INCLUDE_PRERELEASES, VERSION_FILE
+#
+# Precedence: CLI overrides (tracked via SET_* flags so explicit empty strings
+# like --bin "" still override) > [target] section in CONFIG_FILE > defaults.
+load_app_config() {
+    local target="$1"
+    APP_NAME="${target}"
+
+    # Defaults derived from app name
+    GITHUB_REPO=""
+    INSTALL_DIR="${DEFAULT_INSTALL_ROOT}/${target}"
+    ASSET_PATTERN="${DEFAULT_ARCH}.*\.AppImage$"
+    SYMLINK_NAME="${target}.AppImage"
+    BIN_SYMLINK="${DEFAULT_BIN_DIR}/${target}"
+    KEEP_VERSIONS="${DEFAULT_KEEP_VERSIONS}"
+    INCLUDE_PRERELEASES="false"
+
+    local found=false
+    if [[ -f "${CONFIG_FILE}" ]]; then
+        local line in_section=false section key val
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            line="$(trim "${line}")"
+            [[ -z "${line}" || "${line}" == \#* || "${line}" == \;* ]] && continue
+
+            if [[ "${line}" =~ ^\[([^]]+)\]$ ]]; then
+                section="$(trim "${BASH_REMATCH[1]}")"
+                if [[ "${section}" == "${target}" ]]; then
+                    in_section=true
+                    found=true
+                else
+                    in_section=false
+                fi
+                continue
+            fi
+
+            if [[ "${in_section}" == "true" && "${line}" == *=* ]]; then
+                key="$(trim "${line%%=*}")"
+                val="$(strip_quotes "$(trim "${line#*=}")")"
+                case "${key}" in
+                    repo)          GITHUB_REPO="${val}" ;;
+                    install_dir)   INSTALL_DIR="${val}" ;;
+                    asset_pattern) ASSET_PATTERN="${val}" ;;
+                    symlink_name)  SYMLINK_NAME="${val}" ;;
+                    bin_symlink)   BIN_SYMLINK="${val}" ;;
+                    keep_versions) KEEP_VERSIONS="${val}" ;;
+                    prereleases)   INCLUDE_PRERELEASES="${val}" ;;
+                    *)             warn "Unknown config key '${key}' in [${target}]" ;;
+                esac
+            fi
+        done < "${CONFIG_FILE}"
+    fi
+
+    # Apply CLI overrides
+    [[ "${SET_REPO}" == "true" ]]        && GITHUB_REPO="${OPT_REPO}"
+    [[ "${SET_DIR}" == "true" ]]         && INSTALL_DIR="${OPT_DIR}"
+    [[ "${SET_PATTERN}" == "true" ]]     && ASSET_PATTERN="${OPT_PATTERN}"
+    [[ "${SET_SYMLINK}" == "true" ]]     && SYMLINK_NAME="${OPT_SYMLINK}"
+    [[ "${SET_BIN}" == "true" ]]         && BIN_SYMLINK="${OPT_BIN}"
+    [[ "${SET_KEEP}" == "true" ]]        && KEEP_VERSIONS="${OPT_KEEP}"
+    [[ "${SET_PRERELEASES}" == "true" ]] && INCLUDE_PRERELEASES="true"
+
+    INSTALL_DIR="${INSTALL_DIR%/}"
+    VERSION_FILE="${INSTALL_DIR}/.version"
+
+    # Allow unconfigured apps if the user passed --repo/--dir ad-hoc, or if the
+    # default install directory already exists (e.g. versions/prune/uninstall on
+    # a previously ad-hoc installed app).
+    if [[ "${found}" != "true" && "${SET_REPO}" != "true" && "${SET_DIR}" != "true" && ! -d "${INSTALL_DIR}" ]]; then
+        local known
+        known="$(list_configured_apps | paste -sd', ' - || true)"
+        die "App '${target}' not found in ${CONFIG_FILE} (and ${INSTALL_DIR} does not exist). Configured apps: ${known:-none}"
+    fi
+
+    validate_keep_value "${KEEP_VERSIONS}"
+}
+
+# --- Version & Asset Helpers --------------------------------------------------
+
+get_active_appimage_path() {
+    if [[ -n "${SYMLINK_NAME}" && -L "${INSTALL_DIR}/${SYMLINK_NAME}" ]]; then
+        readlink -f "${INSTALL_DIR}/${SYMLINK_NAME}" 2>/dev/null || true
+    fi
+}
+
+# Determine the currently installed version:
+#   1. Exact tag stored in .version (written by aim on install)
+#   2. Fallback: extract a 3+ part version from the active symlink target or any
+#      manually placed *.AppImage (requiring 3 parts avoids false-matching distro
+#      strings like "ubuntu-24.04").
+get_installed_version() {
+    if [[ -f "${VERSION_FILE}" ]]; then
+        tr -d '[:space:]' < "${VERSION_FILE}"
+        return 0
+    fi
+
+    if [[ -d "${INSTALL_DIR}" ]]; then
+        local active file base
+        active="$(get_active_appimage_path)"
+        if [[ -n "${active}" && -f "${active}" ]]; then
+            base="$(basename "${active}")"
+            if [[ "${base}" =~ (v?[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?) ]]; then
+                printf '%s\n' "${BASH_REMATCH[1]}"
+            else
+                printf 'unknown (%s)\n' "${base}"
+            fi
+            return 0
+        fi
+
+        for file in "${INSTALL_DIR}"/*.AppImage; do
+            [[ -f "${file}" && ! -L "${file}" ]] || continue
+            base="$(basename "${file}")"
+            if [[ "${base}" =~ (v?[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?) ]]; then
+                printf '%s\n' "${BASH_REMATCH[1]}"
+            else
+                printf 'unknown (%s)\n' "${base}"
+            fi
+            return 0
+        done
+    fi
+
+    echo "none"
+}
+
+count_retained_appimages() {
+    if [[ ! -d "${INSTALL_DIR}" ]]; then
+        echo "0"
+        return 0
+    fi
+    find "${INSTALL_DIR}" -maxdepth 1 -type f -name '*.AppImage' | wc -l | tr -d '[:space:]'
+}
+
+# Fetch release metadata JSON from the GitHub Releases API.
+# Uses /releases/latest for stable releases, or the first entry of /releases
+# when INCLUDE_PRERELEASES=true. Honors optional $GITHUB_TOKEN.
+fetch_release_json() {
+    local slug="$1"
+    local api_url
+    if [[ "${INCLUDE_PRERELEASES}" == "true" ]]; then
+        api_url="https://api.github.com/repos/${slug}/releases?per_page=1"
+    else
+        api_url="https://api.github.com/repos/${slug}/releases/latest"
+    fi
+
+    local -a curl_args=(
+        -fsSL
+        -H "Accept: application/vnd.github+json"
+        -H "X-GitHub-Api-Version: 2022-11-28"
+    )
+    if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+        curl_args+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+    fi
+
+    local response
+    if ! response="$(curl "${curl_args[@]}" "${api_url}")"; then
+        echo "Error: Failed to query GitHub API (${api_url})." >&2
+        return 1
+    fi
+
+    if [[ "${INCLUDE_PRERELEASES}" == "true" ]]; then
+        jq '.[0]' <<< "${response}"
+    else
+        printf '%s\n' "${response}"
+    fi
+}
+
+# Prompt the user to choose from an array of "filename<TAB>download_url" entries
+# passed by nameref ($1). Fails with a hint in non-interactive shells.
+select_asset() {
+    local -n _candidates=$1
+    local choice idx entry
+
+    if [[ ! -t 0 ]]; then
+        echo "Multiple or unmatched AppImage assets available for '${APP_NAME}':" >&2
+        for entry in "${_candidates[@]}"; do
+            echo "  - ${entry%%$'\t'*}" >&2
+        done
+        echo "Error: Set asset_pattern / --pattern to select one automatically (non-interactive shell)." >&2
+        return 1
+    fi
+
+    echo "Select an AppImage to download for '${APP_NAME}':" >&2
+    for idx in "${!_candidates[@]}"; do
+        printf '  [%d] %s\n' "$((idx + 1))" "${_candidates[$idx]%%$'\t'*}" >&2
+    done
+
+    while true; do
+        read -r -p "Enter choice [1-${#_candidates[@]}]: " choice
+        if [[ "${choice}" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#_candidates[@]} )); then
+            printf '%s\n' "${_candidates[$((choice - 1))]}"
+            return 0
+        fi
+        echo "Invalid selection. Please enter a number between 1 and ${#_candidates[@]}." >&2
+    done
+}
+
+# Enforce KEEP_VERSIONS by removing the oldest *.AppImage files (by mtime) in
+# INSTALL_DIR while always preserving the active file (passed as $1 or resolved
+# from SYMLINK_NAME).
+prune_versions_for_app() {
+    local active_file="${1:-}"
+
+    if [[ "${KEEP_VERSIONS}" == "all" ]]; then
+        return 0
+    fi
+
+    [[ -d "${INSTALL_DIR}" ]] || return 0
+
+    if [[ -z "${active_file}" ]]; then
+        local active_path
+        active_path="$(get_active_appimage_path)"
+        [[ -n "${active_path}" ]] && active_file="$(basename "${active_path}")"
+    fi
+
+    local -a files=()
+    local keep_others="${KEEP_VERSIONS}"
+
+    if [[ -n "${active_file}" && -f "${INSTALL_DIR}/${active_file}" ]]; then
+        keep_others=$((KEEP_VERSIONS - 1))
+        mapfile -t files < <(
+            find "${INSTALL_DIR}" -maxdepth 1 -type f -name '*.AppImage' ! -name "${active_file}" -printf '%T@ %p\n' \
+                | sort -rn \
+                | cut -d' ' -f2-
+        )
+    else
+        mapfile -t files < <(
+            find "${INSTALL_DIR}" -maxdepth 1 -type f -name '*.AppImage' -printf '%T@ %p\n' \
+                | sort -rn \
+                | cut -d' ' -f2-
+        )
+    fi
+
+    if (( ${#files[@]} > keep_others )); then
+        local file
+        for file in "${files[@]:keep_others}"; do
+            echo "Removing old version: $(basename "${file}")"
+            run_priv "${INSTALL_DIR}" rm -f "${file}"
+        done
+    fi
+}
+
+# --- Commands -----------------------------------------------------------------
+
+cmd_list() {
+    local -a apps=()
+    mapfile -t apps < <(list_configured_apps)
+
+    if (( ${#apps[@]} == 0 )); then
+        echo "No apps configured in ${CONFIG_FILE}."
+        return 0
+    fi
+
+    printf '%-16s %-18s %-8s %-24s %s\n' "APP" "INSTALLED" "KEPT" "INSTALL DIR" "REPO"
+    printf '%-16s %-18s %-8s %-24s %s\n' "---" "---------" "----" "-----------" "----"
+
+    local app installed kept
+    for app in "${apps[@]}"; do
+        load_app_config "${app}"
+        installed="$(get_installed_version)"
+        kept="$(count_retained_appimages)"
+        printf '%-16s %-18s %-8s %-24s %s\n' \
+            "${APP_NAME}" "${installed}" "${kept}/${KEEP_VERSIONS}" "${INSTALL_DIR}" "${GITHUB_REPO}"
+    done
+}
+
+cmd_versions() {
+    local app="$1"
+    load_app_config "${app}"
+
+    echo "App:               ${APP_NAME}"
+    echo "Install directory: ${INSTALL_DIR}"
+    echo "Recorded version:  $(get_installed_version)"
+    echo "Keep policy:       latest ${KEEP_VERSIONS}"
+
+    if [[ ! -d "${INSTALL_DIR}" ]]; then
+        echo "Retained versions: none (directory does not exist)"
+        return 0
+    fi
+
+    local active_path active_base=""
+    active_path="$(get_active_appimage_path)"
+    [[ -n "${active_path}" ]] && active_base="$(basename "${active_path}")"
+
+    local -a files=()
+    mapfile -t files < <(
+        find "${INSTALL_DIR}" -maxdepth 1 -type f -name '*.AppImage' -printf '%T@ %p\n' \
+            | sort -rn \
+            | cut -d' ' -f2-
+    )
+
+    if (( ${#files[@]} == 0 )); then
+        echo "Retained versions: none"
+        return 0
+    fi
+
+    echo "Retained versions (newest first):"
+    local file base size mtime marker
+    for file in "${files[@]}"; do
+        base="$(basename "${file}")"
+        size="$(du -h "${file}" | cut -f1)"
+        mtime="$(date -r "${file}" '+%Y-%m-%d %H:%M')"
+        marker=""
+        [[ "${base}" == "${active_base}" ]] && marker="  <-- active"
+        printf '  %-52s %7s  %s%s\n' "${base}" "${size}" "${mtime}" "${marker}"
+    done
+}
+
+cmd_install_or_check() {
+    local app="$1"
+    local mode="$2" # "check" or "install"
+
+    load_app_config "${app}"
+    [[ -n "${GITHUB_REPO}" ]] || { echo "Error: No GitHub repo configured for '${APP_NAME}'." >&2; return 1; }
+
+    local repo_slug installed_version release_json online_version release_url
+    repo_slug="$(parse_repo_slug "${GITHUB_REPO}")"
+    installed_version="$(get_installed_version)"
+
+    echo "=== ${APP_NAME} ==="
+    echo "Repository:        ${GITHUB_REPO}"
+    echo "Install directory: ${INSTALL_DIR}"
+    echo "Installed version: ${installed_version}"
+    echo "Checking GitHub for latest release..."
+
+    release_json="$(fetch_release_json "${repo_slug}")" || return 1
+    online_version="$(jq -r '.tag_name // empty' <<< "${release_json}")"
+    release_url="$(jq -r '.html_url // empty' <<< "${release_json}")"
+
+    if [[ -z "${online_version}" ]]; then
+        echo "Error: Could not determine latest version for '${APP_NAME}' from GitHub." >&2
+        return 1
+    fi
+
+    echo "Online version:    ${online_version}"
+    [[ -n "${release_url}" ]] && echo "Release page:      ${release_url}"
+
+    # Collect all *.AppImage release assets as "name<TAB>url" records.
+    # The end-of-string anchor excludes sidecars like .AppImage.zsync/.sha256.
+    local -a all_assets=() matched_assets=()
+    mapfile -t all_assets < <(
+        jq -r '.assets[]? | select(.name | test("\\.AppImage$"; "i")) | "\(.name)\t\(.browser_download_url)"' <<< "${release_json}"
+    )
+
+    if (( ${#all_assets[@]} == 0 )); then
+        echo "Error: No *.AppImage assets found in release ${online_version}." >&2
+        return 1
+    fi
+
+    local entry
+    if [[ -n "${ASSET_PATTERN}" ]]; then
+        for entry in "${all_assets[@]}"; do
+            if grep -qiE "${ASSET_PATTERN}" <<< "${entry%%$'\t'*}"; then
+                matched_assets+=("${entry}")
+            fi
+        done
+    else
+        matched_assets=("${all_assets[@]}")
+    fi
+
+    if [[ "${mode}" == "check" ]]; then
+        echo "Available AppImages:"
+        for entry in "${all_assets[@]}"; do
+            echo "  - ${entry%%$'\t'*}"
+        done
+        if [[ "${installed_version}" == "${online_version}" ]]; then
+            echo "Status: Up to date (${installed_version})."
+        else
+            echo "Status: Update available (${installed_version} -> ${online_version})."
+        fi
+        return 0
+    fi
+
+    if [[ "${installed_version}" == "${online_version}" && "${FORCE_INSTALL}" != "true" ]]; then
+        echo "Already up to date (${installed_version}). Use --force to reinstall."
+        prune_versions_for_app
+        return 0
+    fi
+
+    local selected_asset=""
+    if (( ${#matched_assets[@]} == 1 )); then
+        selected_asset="${matched_assets[0]}"
+    elif (( ${#matched_assets[@]} == 0 )); then
+        if (( ${#all_assets[@]} == 1 )); then
+            echo "Note: asset_pattern did not match; using the only AppImage available."
+            selected_asset="${all_assets[0]}"
+        else
+            warn "asset_pattern '${ASSET_PATTERN}' matched no assets."
+            selected_asset="$(select_asset all_assets)" || return 1
+        fi
+    else
+        selected_asset="$(select_asset matched_assets)" || return 1
+    fi
+
+    # Stage download in a temp dir first so partial downloads never land in INSTALL_DIR.
+    local asset_name asset_url download_path
+    asset_name="$(basename "${selected_asset%%$'\t'*}")"
+    asset_url="${selected_asset#*$'\t'}"
+
+    TMP_DIR="$(mktemp -d)"
+    download_path="${TMP_DIR}/${asset_name}"
+
+    echo "Downloading ${asset_name}..."
+    curl -fL --progress-bar -o "${download_path}" "${asset_url}"
+    [[ -s "${download_path}" ]] || { echo "Error: Downloaded file is empty." >&2; return 1; }
+
+    echo "Installing to ${INSTALL_DIR}..."
+    run_priv "${INSTALL_DIR}" mkdir -p "${INSTALL_DIR}"
+    run_priv "${INSTALL_DIR}" install -m 0755 "${download_path}" "${INSTALL_DIR}/${asset_name}"
+
+    # Update symlinks atomically (-sfn replaces existing symlinks cleanly).
+    if [[ -n "${SYMLINK_NAME}" ]]; then
+        run_priv "${INSTALL_DIR}" ln -sfn "${asset_name}" "${INSTALL_DIR}/${SYMLINK_NAME}"
+    fi
+
+    if [[ -n "${BIN_SYMLINK}" ]]; then
+        local bin_dir bin_target
+        bin_dir="$(dirname "${BIN_SYMLINK}")"
+        bin_target="${INSTALL_DIR}/${SYMLINK_NAME:-${asset_name}}"
+        run_priv "${bin_dir}" mkdir -p "${bin_dir}"
+        run_priv "${bin_dir}" ln -sfn "${bin_target}" "${BIN_SYMLINK}"
+    fi
+
+    # Write .version in TMP_DIR and install via run_priv so we never pipe stdin
+    # into doas/sudo (which can interfere with TTY password prompts).
+    printf '%s\n' "${online_version}" > "${TMP_DIR}/.version"
+    run_priv "${INSTALL_DIR}" install -m 0644 "${TMP_DIR}/.version" "${VERSION_FILE}"
+
+    prune_versions_for_app "${asset_name}"
+
+    rm -rf "${TMP_DIR}"
+    TMP_DIR=""
+
+    echo ""
+    echo "Installed ${APP_NAME} ${online_version}!"
+    echo "  AppImage: ${INSTALL_DIR}/${asset_name}"
+    if [[ -n "${SYMLINK_NAME}" ]]; then
+        echo "  Symlink:  ${INSTALL_DIR}/${SYMLINK_NAME}"
+    fi
+    if [[ -n "${BIN_SYMLINK}" ]]; then
+        echo "  Command:  ${BIN_SYMLINK}"
+    fi
+}
+
+cmd_prune() {
+    local app="$1"
+    load_app_config "${app}"
+
+    echo "=== ${APP_NAME} ==="
+    if [[ ! -d "${INSTALL_DIR}" ]]; then
+        echo "Nothing to prune (${INSTALL_DIR} does not exist)."
+        return 0
+    fi
+
+    local before after
+    before="$(count_retained_appimages)"
+    prune_versions_for_app
+    after="$(count_retained_appimages)"
+    echo "Retained AppImages: ${after} (policy: latest ${KEEP_VERSIONS}, removed $((before - after)))."
+}
+
+# Safely uninstall an app: removes only aim-managed files (*.AppImage, .version,
+# SYMLINK_NAME), removes BIN_SYMLINK only if it points inside INSTALL_DIR, and
+# removes INSTALL_DIR via rmdir so unrelated user files are never lost.
+cmd_uninstall() {
+    local app="$1"
+    load_app_config "${app}"
+
+    is_safe_install_dir "${INSTALL_DIR}" || die "Refusing to uninstall from unsafe directory: ${INSTALL_DIR}"
+
+    local -a dir_items=()
+    local remove_bin_symlink=false
+    local item
+
+    if [[ -d "${INSTALL_DIR}" ]]; then
+        while IFS= read -r item; do
+            dir_items+=("${item}")
+        done < <(find "${INSTALL_DIR}" -maxdepth 1 \( -name '*.AppImage' -o -name '.version' \) | sort)
+
+        if [[ -n "${SYMLINK_NAME}" && -L "${INSTALL_DIR}/${SYMLINK_NAME}" ]]; then
+            local sym_path="${INSTALL_DIR}/${SYMLINK_NAME}"
+            local already=false
+            for item in "${dir_items[@]}"; do
+                [[ "${item}" == "${sym_path}" ]] && already=true
+            done
+            [[ "${already}" == "false" ]] && dir_items+=("${sym_path}")
+        fi
+    fi
+
+    # Only delete BIN_SYMLINK if it is a symlink whose target lies inside INSTALL_DIR.
+    if [[ -n "${BIN_SYMLINK}" && -L "${BIN_SYMLINK}" ]]; then
+        local link_target resolved_target resolved_dir
+        link_target="$(readlink "${BIN_SYMLINK}" 2>/dev/null || true)"
+        resolved_target="$(readlink -m "${BIN_SYMLINK}" 2>/dev/null || true)"
+        resolved_dir="$(readlink -m "${INSTALL_DIR}" 2>/dev/null || printf '%s' "${INSTALL_DIR}")"
+        if [[ "${link_target}" == "${INSTALL_DIR}"/* || "${resolved_target}" == "${resolved_dir}"/* ]]; then
+            remove_bin_symlink=true
+        else
+            warn "Skipping ${BIN_SYMLINK}: symlink points outside ${INSTALL_DIR} (${link_target})."
+        fi
+    elif [[ -n "${BIN_SYMLINK}" && -e "${BIN_SYMLINK}" ]]; then
+        warn "Skipping ${BIN_SYMLINK}: exists but is not a symlink."
+    fi
+
+    if (( ${#dir_items[@]} == 0 )) && [[ "${remove_bin_symlink}" == "false" && ! -d "${INSTALL_DIR}" ]]; then
+        echo "${APP_NAME} does not appear to be installed (${INSTALL_DIR} not found)."
+        return 0
+    fi
+
+    echo "Will uninstall '${APP_NAME}':"
+    for item in "${dir_items[@]}"; do
+        echo "  - ${item}"
+    done
+    if [[ "${remove_bin_symlink}" == "true" ]]; then
+        echo "  - ${BIN_SYMLINK}"
+    fi
+    if [[ -d "${INSTALL_DIR}" ]]; then
+        echo "  - ${INSTALL_DIR} (if empty afterwards)"
+    fi
+
+    if [[ "${ASSUME_YES}" != "true" ]]; then
+        if [[ ! -t 0 ]]; then
+            die "Refusing to uninstall in non-interactive shell without --yes."
+        fi
+        local reply
+        read -r -p "Proceed with uninstalling '${APP_NAME}'? [y/N]: " reply
+        case "${reply}" in
+            y|Y|yes|YES) ;;
+            *) echo "Aborted."; return 0 ;;
+        esac
+    fi
+
+    for item in "${dir_items[@]}"; do
+        run_priv "${INSTALL_DIR}" rm -f "${item}"
+    done
+
+    if [[ "${remove_bin_symlink}" == "true" ]]; then
+        run_priv "$(dirname "${BIN_SYMLINK}")" rm -f "${BIN_SYMLINK}"
+    fi
+
+    if [[ -d "${INSTALL_DIR}" ]]; then
+        if [[ -z "$(ls -A "${INSTALL_DIR}")" ]]; then
+            # rmdir modifies the parent directory, so check permissions on dirname.
+            run_priv "$(dirname "${INSTALL_DIR}")" rmdir "${INSTALL_DIR}"
+        else
+            warn "Kept ${INSTALL_DIR} because it still contains non-managed files."
+        fi
+    fi
+
+    echo "Uninstalled ${APP_NAME}."
+}
+
+# --- Argument Parsing ---------------------------------------------------------
+
+COMMAND=""
+TARGET_APP=""
+TARGET_ALL=false
+CHECK_ONLY=false
+FORCE_INSTALL=false
+ASSUME_YES=false
+
+# SET_* flags distinguish an explicit CLI override (including empty string "")
+# from an omitted option so load_app_config can apply exact precedence.
+SET_REPO=false;        OPT_REPO=""
+SET_DIR=false;         OPT_DIR=""
+SET_PATTERN=false;     OPT_PATTERN=""
+SET_SYMLINK=false;     OPT_SYMLINK=""
+SET_BIN=false;         OPT_BIN=""
+SET_KEEP=false;        OPT_KEEP=""
+SET_PRERELEASES=false
+
+if [[ $# -eq 0 ]]; then
+    usage
+    exit 1
+fi
+
+case "$1" in
+    install|update|check|list|versions|prune|uninstall)
+        COMMAND="$1"
+        shift
+        ;;
+    -V|--version)
+        printf 'aim %s\n' "${VERSION}"
+        exit 0
+        ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    *)
+        die "Unknown command: $1 (use --help for usage)"
+        ;;
+esac
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -a|--all)         TARGET_ALL=true ;;
+        -c|--check)       CHECK_ONLY=true ;;
+        -f|--force)       FORCE_INSTALL=true ;;
+        -y|--yes)         ASSUME_YES=true ;;
+        --prereleases)    SET_PRERELEASES=true ;;
+        -k|--keep)
+            [[ $# -ge 2 ]] || die "Option $1 requires an argument."
+            SET_KEEP=true; OPT_KEEP="$2"; shift ;;
+        --config)
+            [[ $# -ge 2 ]] || die "Option $1 requires an argument."
+            CONFIG_FILE="$2"; shift ;;
+        --priv)
+            [[ $# -ge 2 ]] || die "Option $1 requires an argument."
+            PRIV_CMD="$2"; shift ;;
+        --repo)
+            [[ $# -ge 2 ]] || die "Option $1 requires an argument."
+            SET_REPO=true; OPT_REPO="$2"; shift ;;
+        --dir)
+            [[ $# -ge 2 ]] || die "Option $1 requires an argument."
+            SET_DIR=true; OPT_DIR="$2"; shift ;;
+        --pattern)
+            [[ $# -ge 2 ]] || die "Option $1 requires an argument."
+            SET_PATTERN=true; OPT_PATTERN="$2"; shift ;;
+        --symlink)
+            [[ $# -ge 2 ]] || die "Option $1 requires an argument."
+            SET_SYMLINK=true; OPT_SYMLINK="$2"; shift ;;
+        --bin)
+            [[ $# -ge 2 ]] || die "Option $1 requires an argument."
+            SET_BIN=true; OPT_BIN="$2"; shift ;;
+        -V|--version)
+            printf 'aim %s\n' "${VERSION}"; exit 0 ;;
+        -h|--help)
+            usage; exit 0 ;;
+        -*)
+            die "Unknown option: $1 (use --help for usage)" ;;
+        *)
+            if [[ -z "${TARGET_APP}" ]]; then
+                TARGET_APP="$1"
+            else
+                die "Unexpected extra argument: $1"
+            fi
+            ;;
+    esac
+    shift
+done
+
+# Normalize aliases / flags
+[[ "${SET_KEEP}" == "true" ]] && validate_keep_value "${OPT_KEEP}"
+[[ "${COMMAND}" == "update" ]] && COMMAND="install"
+[[ "${COMMAND}" == "install" && "${CHECK_ONLY}" == "true" ]] && COMMAND="check"
+[[ "${COMMAND}" == "check" && -z "${TARGET_APP}" ]] && TARGET_ALL=true
+
+# --- Dispatch -----------------------------------------------------------------
+
+# Run a command handler across either TARGET_APP or all configured apps (--all).
+# Continues through remaining apps if one fails, returning non-zero at the end.
+run_for_targets() {
+    local fn="$1"
+    shift
+    local -a targets=()
+    if [[ "${TARGET_ALL}" == "true" ]]; then
+        mapfile -t targets < <(list_configured_apps)
+        (( ${#targets[@]} > 0 )) || die "No apps configured in ${CONFIG_FILE}."
+    else
+        [[ -n "${TARGET_APP}" ]] || die "Command '${COMMAND}' requires an <app> name or --all."
+        targets=("${TARGET_APP}")
+    fi
+
+    local app status=0 first=true
+    for app in "${targets[@]}"; do
+        [[ "${first}" == "true" ]] || echo ""
+        first=false
+        if ! "${fn}" "${app}" "$@"; then
+            status=1
+        fi
+    done
+    return "${status}"
+}
+
+case "${COMMAND}" in
+    list)
+        cmd_list
+        ;;
+    versions)
+        [[ -n "${TARGET_APP}" ]] || die "Command 'versions' requires an <app> name."
+        cmd_versions "${TARGET_APP}"
+        ;;
+    check)
+        require_cmd curl
+        require_cmd jq
+        run_for_targets cmd_install_or_check "check"
+        ;;
+    install)
+        require_cmd curl
+        require_cmd jq
+        run_for_targets cmd_install_or_check "install"
+        ;;
+    prune)
+        run_for_targets cmd_prune
+        ;;
+    uninstall)
+        [[ -n "${TARGET_APP}" ]] || die "Command 'uninstall' requires an <app> name."
+        [[ "${TARGET_ALL}" == "false" ]] || die "Refusing --all with uninstall; specify an explicit app name."
+        cmd_uninstall "${TARGET_APP}"
+        ;;
+esac
